@@ -48,7 +48,7 @@ pub enum DiskView {
 }
 
 pub enum Action {
-    Signal { pids: Vec<u32>, sig: i32 },
+    Signal { targets: Vec<procs::Target>, sig: i32 },
     QuitApp { app: PathBuf, pids: Vec<u32> },
     Trash { paths: Vec<PathBuf>, size: u64 },
 }
@@ -277,34 +277,22 @@ impl App {
         }
     }
 
-    fn matches(&self, p: &procs::ProcInfo) -> bool {
-        if self.only_mine && p.uid != Some(self.mon.my_uid) {
-            return false;
-        }
-        if self.filter.is_empty() {
-            return true;
-        }
-        let f = self.filter.to_lowercase();
-        p.name.to_lowercase().contains(&f)
-            || p.pid.to_string() == f
-            || p.app_name().is_some_and(|a| a.to_lowercase().contains(&f))
-            || p.cmd.to_lowercase().contains(&f)
-    }
-
     pub fn rebuild_rows(&mut self) {
         if let Some(k) = self.row_key(self.sel) {
             self.sel_key = Some(k);
         }
         let cmp = self.proc_cmp();
+        let needle = self.filter.to_lowercase();
+        let matches = |p: &procs::ProcInfo| (!self.only_mine || p.uid == Some(self.mon.my_uid)) && p.found_by(&needle);
         let rows: Vec<ProcRow> = match self.view {
             ProcView::Flat => {
-                let mut v: Vec<&procs::ProcInfo> = self.mon.procs.iter().filter(|p| self.matches(p)).collect();
+                let mut v: Vec<&procs::ProcInfo> = self.mon.procs.iter().filter(|p| matches(p)).collect();
                 v.sort_by(|a, b| cmp(a, b));
                 v.into_iter().map(|p| ProcRow::Proc { pid: p.pid, depth: 0 }).collect()
             }
             ProcView::Tree => {
                 let mut visible: HashSet<u32> = HashSet::new();
-                for p in self.mon.procs.iter().filter(|p| self.matches(p)) {
+                for p in self.mon.procs.iter().filter(|p| matches(p)) {
                     let mut cur = Some(p.pid);
                     while let Some(pid) = cur {
                         if !visible.insert(pid) {
@@ -316,8 +304,8 @@ impl App {
                 self.mon.tree_order(&visible, &cmp).into_iter().map(|(pid, depth)| ProcRow::Proc { pid, depth }).collect()
             }
             ProcView::Apps => {
-                let mut g: Vec<AppGroup> =
-                    self.mon.groups().into_iter().filter(|g| g.pids.iter().any(|pid| self.mon.get(*pid).is_some_and(|p| self.matches(p)))).collect();
+                let mut g: Vec<&AppGroup> =
+                    self.mon.groups().iter().filter(|g| g.pids.iter().any(|pid| self.mon.get(*pid).is_some_and(&matches))).collect();
                 let (key, desc) = (self.sort, self.sort_desc);
                 g.sort_by(|a, b| {
                     let o = match key {
@@ -328,7 +316,7 @@ impl App {
                     };
                     if desc { o.reverse() } else { o }
                 });
-                g.into_iter().map(ProcRow::Group).collect()
+                g.into_iter().cloned().map(ProcRow::Group).collect()
             }
         };
         drop(cmp);
@@ -396,13 +384,13 @@ impl App {
         let (title, action) = if force {
             lines.push((tr("The process will be killed immediately (SIGKILL).").into(), Level::Warn));
             lines.push((tr("Unsaved work will be lost. Use only if a normal stop did not help.").into(), Level::Danger));
-            (tr("Force quit?"), Action::Signal { pids: pids.clone(), sig: libc::SIGKILL })
+            (tr("Force quit?"), Action::Signal { targets: self.mon.targets(&pids), sig: libc::SIGKILL })
         } else if let (true, Some(app)) = (is_app_quit, app) {
             lines.push((tr("The app quits as if you pressed ⌘Q: it saves its state and asks about unsaved documents.").into(), Level::Ok));
             (tr("Quit the app?"), Action::QuitApp { app, pids: pids.clone() })
         } else {
             lines.push((tr("The process is asked to quit (SIGTERM) and can close its files and connections properly.").into(), Level::Ok));
-            (tr("Stop the process?"), Action::Signal { pids: pids.clone(), sig: libc::SIGTERM })
+            (tr("Stop the process?"), Action::Signal { targets: self.mon.targets(&pids), sig: libc::SIGTERM })
         };
         let require = if safety == Safety::System {
             lines.push((Safety::System.explain().into(), Level::Danger));
@@ -419,13 +407,13 @@ impl App {
             return;
         }
         let Some(p) = self.selected_proc() else { return };
-        let (pid, name, safety, stopped) = (p.pid, p.name.clone(), p.safety, p.stopped);
+        let (target, name, safety, stopped) = (p.target(), p.name.clone(), p.safety, p.stopped);
         if safety != Safety::User {
             self.set_status(tr("Only your own processes can be paused: freezing a system one can hang the Mac."), Level::Danger);
             return;
         }
         let sig = if stopped { libc::SIGCONT } else { libc::SIGSTOP };
-        match procs::send_signal(pid, sig) {
+        match procs::send_signal(target, sig) {
             Ok(()) => self.set_status(if stopped { trf("“{0}” resumed", &[&name]) } else { trf("“{0}” paused", &[&name]) }, Level::Ok),
             Err(e) => self.set_status(trf("Failed: {0}", &[&e]), Level::Danger),
         }
@@ -523,13 +511,7 @@ impl App {
     }
 
     fn running_in(&self, path: &Path) -> Vec<String> {
-        let mut v: Vec<String> = self
-            .mon
-            .procs
-            .iter()
-            .filter(|p| p.exe.as_deref().is_some_and(|e| e.starts_with(path)) || p.cwd.as_deref().is_some_and(|c| c.starts_with(path)))
-            .map(|p| format!("{} ({})", p.name, p.pid))
-            .collect();
+        let mut v: Vec<String> = self.mon.running_in(path).iter().map(|p| format!("{} ({})", p.name, p.pid)).collect();
         v.sort();
         v.dedup();
         v.truncate(5);
@@ -570,18 +552,18 @@ impl App {
 
     fn execute(&mut self, a: Action) {
         match a {
-            Action::Signal { pids, sig } => {
+            Action::Signal { targets, sig } => {
                 let mut errs = Vec::new();
-                for pid in &pids {
-                    let name = self.mon.get(*pid).map(|p| p.name.clone()).unwrap_or_default();
-                    match procs::send_signal(*pid, sig) {
-                        Ok(()) if sig == libc::SIGTERM => self.pending.push((*pid, name, Instant::now())),
+                for t in &targets {
+                    let name = self.mon.get(t.pid).map(|p| p.name.clone()).unwrap_or_default();
+                    match procs::send_signal(*t, sig) {
+                        Ok(()) if sig == libc::SIGTERM => self.pending.push((t.pid, name, Instant::now())),
                         Ok(()) => {}
-                        Err(e) => errs.push(format!("{name} ({pid}): {e}")),
+                        Err(e) => errs.push(format!("{name} ({}): {e}", t.pid)),
                     }
                 }
                 if errs.is_empty() {
-                    let n = pids.len();
+                    let n = targets.len();
                     let msg = if sig == libc::SIGKILL {
                         trf("Force quit: {0}.", &[&fmt::n(n as u64, fmt::Noun::Process)])
                     } else {

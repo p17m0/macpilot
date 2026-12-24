@@ -61,11 +61,21 @@ pub fn read(p: &Path) -> io::Result<Vec<Entry>> {
         fileattr: libc::ATTR_FILE_LINKCOUNT | libc::ATTR_FILE_ALLOCSIZE,
         forkattr: 0,
     };
-    let mut buf = vec![0u8; 64 * 1024];
+    thread_local! {
+        /// One buffer per thread: a new one for each of a few hundred thousand folders is a lot of zeroing.
+        static BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    BUF.with_borrow_mut(|buf| {
+        buf.resize(64 * 1024, 0);
+        read_all(&fd, &mut list, buf)
+    })
+}
+
+fn read_all(fd: &Fd, list: &mut libc::attrlist, buf: &mut [u8]) -> io::Result<Vec<Entry>> {
     let mut out = Vec::new();
     loop {
         let n = unsafe {
-            libc::getattrlistbulk(fd.0, (&raw mut list).cast(), buf.as_mut_ptr().cast(), buf.len(), u64::from(libc::FSOPT_PACK_INVAL_ATTRS))
+            libc::getattrlistbulk(fd.0, (&raw mut *list).cast(), buf.as_mut_ptr().cast(), buf.len(), u64::from(libc::FSOPT_PACK_INVAL_ATTRS))
         };
         if n < 0 {
             return Err(io::Error::last_os_error());
@@ -75,7 +85,7 @@ pub fn read(p: &Path) -> io::Result<Vec<Entry>> {
         }
         let mut at = 0usize;
         for _ in 0..n {
-            let Some(len) = read_at::<u32>(&buf, at) else { break };
+            let Some(len) = read_at::<u32>(buf, at) else { break };
             let rec = &buf[at..(at + len as usize).min(buf.len())];
             at += len as usize;
             if let Some(e) = parse(rec) {

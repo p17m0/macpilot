@@ -68,7 +68,7 @@ pub fn load() -> Vec<Entry> {
 
 pub fn save(entries: &[Entry]) {
     let _ = std::fs::create_dir_all(crate::settings::dir());
-    let _ = std::fs::write(file(), render(entries));
+    let _ = crate::write_file(&file(), render(entries));
 }
 
 /// Drop what is too old, and keep the journal a reasonable size.

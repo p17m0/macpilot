@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.9.2
+
+- **Pause and Resume work**: a paused process is now shown as paused and offers Resume. The state was read only once, when the process appeared, so a paused one could not be resumed from MacPilot. Stop works on a paused process at once, too.
+- **Duplicates**: files between 64 and 128 KB that differ only past the first 64 KB were taken for copies of each other; every file is now compared in full. Before anything goes to the Trash, MacPilot checks that the copy you keep and the ones you remove are still what they were at the time of the search. Files that are only in iCloud are skipped instead of being downloaded.
+- **The right process**: a signal goes only to the process you chose, not to another one that got its number while the dialog was open.
+- “Running from here right now” looks at the folder a program works in now, not the one it started in.
+- **Lighter process list**: it comes straight from the kernel, and what never changes (path, arguments, owner) is read once per process. A refresh takes 7–9 ms instead of 24. Open ports are looked up only while the Processes page is open, and the background readers sleep until they are needed instead of checking four times a second.
+- **Lighter scans**: disk scans and the duplicate finder use the fast cores only — the same speed or a little better for about half the CPU time. Looking for build folders no longer holds up the window.
+- **Safer files**: settings and journals are written in one piece, so a crash or a full disk cannot leave half a file.
+
 ## 0.9.1
 
 - Disk opens on the Map, now the first of its sections: where the space went, at a glance.

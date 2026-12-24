@@ -270,7 +270,8 @@ fn legend(ui: &mut Ui, c: Color32, text: &str) {
 
 fn energy_users(g: &mut Gui, ui: &mut Ui, b: &Battery) {
     ui.label(RichText::new(tr("Using energy now")).section());
-    let mut groups: Vec<_> = g.snap.groups().into_iter().filter(|gr| gr.power.is_some_and(|p| p >= 0.05)).collect();
+    let snap = g.snap.clone();
+    let mut groups: Vec<_> = snap.groups().iter().filter(|gr| gr.power.is_some_and(|p| p >= 0.05)).collect();
     groups.sort_by(|a, b| b.power.unwrap_or(0.0).total_cmp(&a.power.unwrap_or(0.0)));
     groups.truncate(8);
     ui.label(

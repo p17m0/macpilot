@@ -206,7 +206,7 @@ pub fn save_summary(scan: &Scan) {
     };
     let dir = history_dir();
     let _ = std::fs::create_dir_all(&dir);
-    let _ = std::fs::write(dir.join(format!("{}.tsv", day(at))), text);
+    let _ = crate::write_file(&dir.join(format!("{}.tsv", day(at))), text);
     // Old days go.
     let cutoff = day(at - KEEP_DAYS * 86_400);
     if let Ok(rd) = std::fs::read_dir(&dir) {

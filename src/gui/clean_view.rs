@@ -488,7 +488,7 @@ fn stale_banner(g: &mut Gui, ui: &mut Ui) {
 // ---------------------------------------------------------------------------
 
 fn dev(g: &mut Gui, ui: &mut Ui) {
-    if !g.scan_ready() {
+    if !g.scan_ready() || (g.junk_looking && g.junk.is_empty()) {
         w::waiting(ui, tr("Looking for build folders…"));
         return;
     }

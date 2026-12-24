@@ -199,7 +199,7 @@ fn recommendations(g: &Gui) -> Vec<Rec> {
 
     let mem_r = s.mem_used as f64 / s.mem_total.max(1) as f64;
     if s.pressure >= 2 || s.swap_used > 4_000_000_000 || mem_r > 0.92 {
-        let mut top = groups.clone();
+        let mut top: Vec<_> = groups.iter().collect();
         top.sort_by_key(|a| std::cmp::Reverse(a.mem));
         let names: Vec<String> = top.iter().take(3).map(|g| format!("{} ({})", g.label, fmt::bytes(g.mem))).collect();
         out.push(Rec {
@@ -218,7 +218,7 @@ fn recommendations(g: &Gui) -> Vec<Rec> {
         });
     }
 
-    battery_recs(g, &groups, &mut out);
+    battery_recs(g, groups, &mut out);
 
     // The home folder grew a lot lately: say where.
     if let Some((Some(at), list)) = &g.changes {
@@ -577,9 +577,7 @@ pub fn show(g: &mut Gui, ui: &mut Ui) {
 pub fn dev_select(g: &mut Gui) {
     match g.page {
         Page::Procs => {
-            let mut gr = g.snap.groups();
-            gr.sort_by_key(|a| std::cmp::Reverse(a.mem));
-            g.sel = gr.first().map(|x| Sel::Group(x.key.clone()));
+            g.sel = g.snap.groups().iter().max_by_key(|a| a.mem).map(|x| Sel::Group(x.key.clone()));
             if std::env::var("MACPILOT_CONFIRM").is_ok() {
                 crate::procs_view::ask_stop(g, false);
             }

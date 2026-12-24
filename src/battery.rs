@@ -242,7 +242,7 @@ pub fn append_history(s: Sample, all: &[Sample]) {
     if s.ts - first > (KEEP_DAYS + 1) * 86_400 {
         let cutoff = s.ts - KEEP_DAYS * 86_400;
         let text: String = all.iter().filter(|x| x.ts >= cutoff).chain(std::iter::once(&s)).map(line).collect();
-        let _ = std::fs::write(&path, text);
+        let _ = crate::write_file(&path, text);
     } else if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
         let _ = f.write_all(line(&s).as_bytes());
     }

@@ -13,22 +13,12 @@ use crate::widgets::{self as w, C, Level, Txt};
 use crate::{Action, Confirm, DiskMode, Gui, Page, ProcView, Sel, SortKey};
 
 enum Row {
-    Proc { pid: u32, depth: usize },
-    Group(AppGroup),
-}
-
-fn matches(g: &Gui, p: &ProcInfo) -> bool {
-    if g.only_mine && p.uid != Some(g.snap.my_uid) {
-        return false;
-    }
-    if g.filter.is_empty() {
-        return true;
-    }
-    let f = g.filter.to_lowercase();
-    p.name.to_lowercase().contains(&f)
-        || p.pid.to_string() == f
-        || p.app_name().is_some_and(|a| a.to_lowercase().contains(&f))
-        || p.cmd.to_lowercase().contains(&f)
+    Proc {
+        pid: u32,
+        depth: usize,
+    },
+    /// Index in `Snapshot::groups`.
+    Group(usize),
 }
 
 type Net = std::sync::Arc<std::collections::HashMap<u32, macpilot::net::Rate>>;
@@ -61,17 +51,19 @@ fn cmp_procs(key: SortKey, desc: bool, net: Net) -> impl Fn(&ProcInfo, &ProcInfo
 
 fn build_rows(g: &Gui) -> Vec<Row> {
     let s = &g.snap;
+    let needle = g.filter.to_lowercase();
+    let matches = |p: &ProcInfo| (!g.only_mine || p.uid == Some(s.my_uid)) && p.found_by(&needle);
     let net = g.net.lock().unwrap().clone();
     let cmp = cmp_procs(g.sort, g.sort_desc, net.clone());
     match g.view {
         ProcView::Flat => {
-            let mut v: Vec<&ProcInfo> = s.procs.iter().filter(|p| matches(g, p)).collect();
+            let mut v: Vec<&ProcInfo> = s.procs.iter().filter(|p| matches(p)).collect();
             v.sort_by(|a, b| cmp(a, b));
             v.into_iter().map(|p| Row::Proc { pid: p.pid, depth: 0 }).collect()
         }
         ProcView::Tree => {
             let mut visible: HashSet<u32> = HashSet::new();
-            for p in s.procs.iter().filter(|p| matches(g, p)) {
+            for p in s.procs.iter().filter(|p| matches(p)) {
                 let mut cur = Some(p.pid);
                 while let Some(pid) = cur {
                     if !visible.insert(pid) {
@@ -83,9 +75,10 @@ fn build_rows(g: &Gui) -> Vec<Row> {
             s.tree_order(&visible, &cmp).into_iter().map(|(pid, depth)| Row::Proc { pid, depth }).collect()
         }
         ProcView::Apps => {
-            let mut v: Vec<AppGroup> = s.groups().into_iter().filter(|gr| gr.pids.iter().any(|p| s.get(*p).is_some_and(|x| matches(g, x)))).collect();
+            let mut v: Vec<(usize, &AppGroup)> =
+                s.groups().iter().enumerate().filter(|(_, gr)| gr.pids.iter().any(|p| s.get(*p).is_some_and(&matches))).collect();
             let (key, desc) = (g.sort, g.sort_desc);
-            v.sort_by(|a, b| {
+            v.sort_by(|(_, a), (_, b)| {
                 let o = match key {
                     SortKey::Cpu => a.cpu.total_cmp(&b.cpu),
                     SortKey::Mem => a.mem.cmp(&b.mem),
@@ -96,7 +89,7 @@ fn build_rows(g: &Gui) -> Vec<Row> {
                 };
                 if desc { o.reverse() } else { o }
             });
-            v.into_iter().map(Row::Group).collect()
+            v.into_iter().map(|(i, _)| Row::Group(i)).collect()
         }
     }
 }
@@ -196,7 +189,7 @@ fn table(g: &mut Gui, ui: &mut Ui, rows: &[Row]) {
         .iter()
         .map(|r| match r {
             Row::Proc { pid, .. } => snap.get(*pid).map(|p| p.mem).unwrap_or(0),
-            Row::Group(gr) => gr.mem,
+            Row::Group(i) => snap.groups()[*i].mem,
         })
         .max()
         .unwrap_or(1)
@@ -286,7 +279,8 @@ fn table(g: &mut Gui, ui: &mut Ui, rows: &[Row]) {
     })
     .body(|body| {
         body.rows(28.0, rows.len(), |mut row| match &rows[row.index()] {
-            Row::Group(gr) => {
+            Row::Group(i) => {
+                let gr = &snap.groups()[*i];
                 let sel = Sel::Group(gr.key.clone());
                 row.set_selected(g.sel.as_ref() == Some(&sel));
                 row.col(|ui| {
@@ -464,7 +458,7 @@ fn mem_cell(ui: &mut Ui, mem: u64, max: u64) {
 
 fn selected_group(g: &Gui) -> Option<AppGroup> {
     let Some(Sel::Group(k)) = &g.sel else { return None };
-    g.snap.groups().into_iter().find(|gr| &gr.key == k)
+    g.snap.group(k).cloned()
 }
 
 fn selected_proc(g: &Gui) -> Option<ProcInfo> {
@@ -497,7 +491,7 @@ fn detail(g: &mut Gui, ui: &mut Ui) {
 }
 
 fn summary(ui: &mut Ui, s: &Snapshot) {
-    let mut groups = s.groups();
+    let mut groups: Vec<&AppGroup> = s.groups().iter().collect();
     for (title, by_cpu) in [(tr("Most memory"), false), (tr("Most CPU"), true)] {
         w::card(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -548,7 +542,7 @@ fn safety_block(ui: &mut Ui, s: Safety) {
 }
 
 fn ports_block(g: &Gui, ui: &mut Ui, pids: &[u32]) {
-    let ports = g.ports.lock().unwrap();
+    let ports = g.ports.lock().unwrap().clone();
     let mut all: Vec<String> = pids.iter().filter_map(|p| ports.get(p)).flatten().cloned().collect();
     all.sort();
     all.dedup();
@@ -718,7 +712,7 @@ fn action_buttons(g: &mut Gui, ui: &mut Ui, safety: Safety, is_app: bool, single
                 .on_disabled_hover_text(tr("Only your own processes can be paused: freezing a system one can hang the Mac."));
             if r.clicked() {
                 let sig = if p.stopped { libc::SIGCONT } else { libc::SIGSTOP };
-                match procs::send_signal(p.pid, sig) {
+                match procs::send_signal(p.target(), sig) {
                     Ok(()) => {
                         g.log(if p.stopped { macpilot::actionlog::Kind::Resume } else { macpilot::actionlog::Kind::Pause }, 1, 0, p.name.clone());
                         g.toast(if p.stopped { trf("“{0}” resumed", &[&p.name]) } else { trf("“{0}” paused", &[&p.name]) }, Level::Ok)
@@ -790,14 +784,14 @@ pub fn ask_stop(g: &mut Gui, force: bool) {
     let (title, button, action, danger) = if force {
         lines.push((tr("The process will be killed immediately (SIGKILL).").into(), Level::Warn));
         lines.push((tr("Unsaved work will be lost. Use only if a normal stop did not help.").into(), Level::Danger));
-        (tr("Force quit?"), tr("Force quit"), Action::Signal { pids: pids.clone(), sig: libc::SIGKILL, admin: foreign }, true)
+        (tr("Force quit?"), tr("Force quit"), Action::Signal { targets: s.targets(&pids), sig: libc::SIGKILL, admin: foreign }, true)
     } else if let (true, Some(app)) = (is_app_quit, app) {
         lines.push((tr("The app quits as if you pressed ⌘Q: it saves its state and asks about unsaved documents.").into(), Level::Ok));
         let main_pid = pids.iter().copied().find(|p| s.get(*p).is_some_and(|x| x.is_main_app));
         (tr("Quit the app?"), tr("Quit"), Action::QuitApp { app, main_pid }, false)
     } else {
         lines.push((tr("The process is asked to quit (SIGTERM) and can close its files and connections properly.").into(), Level::Ok));
-        (tr("Stop the process?"), tr("Stop"), Action::Signal { pids: pids.clone(), sig: libc::SIGTERM, admin: foreign }, false)
+        (tr("Stop the process?"), tr("Stop"), Action::Signal { targets: s.targets(&pids), sig: libc::SIGTERM, admin: foreign }, false)
     };
     if foreign {
         lines.push((tr("It belongs to another user — macOS will ask for an administrator password.").into(), Level::Warn));

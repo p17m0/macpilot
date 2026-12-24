@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -64,11 +65,29 @@ fn hash(p: &Path) -> u64 {
     hash_more(0xcbf2_9ce4_8422_2325, b)
 }
 
+/// The keys of the index are hashes already: hashing them once more only takes time.
+#[derive(Default, Clone, Copy)]
+struct Hashed(u64);
+
+impl Hasher for Hashed {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        self.0 = hash_more(self.0, bytes);
+    }
+    fn write_u64(&mut self, v: u64) {
+        // The table picks a slot by the low bits and tells entries apart by the high ones; FNV
+        // mixes the high ones less, so they are folded in.
+        self.0 = v ^ (v >> 32);
+    }
+}
+
 #[derive(Default)]
 pub struct DirMap {
     nodes: Vec<Node>,
     names: Vec<u8>,
-    index: HashMap<u64, u32>,
+    index: HashMap<u64, u32, BuildHasherDefault<Hashed>>,
     /// Paths whose hash collides with another path's (practically never, but correctness first).
     overflow: HashMap<PathBuf, u32>,
     measured: usize,

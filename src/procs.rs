@@ -1,16 +1,21 @@
 //! Processes: collection, safety classification, human-readable descriptions and control.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
-use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind, Users};
+use sysinfo::{System, Users};
 
+use crate::proclist::{self, Counters, Start, State};
 use crate::{tr, trf};
 
 /// How dangerous it is to stop a process.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Safety {
     /// A regular process of the current user.
+    #[default]
     User,
     /// A system process or another user's process: needs explicit confirmation.
     System,
@@ -47,36 +52,80 @@ impl Safety {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct ProcInfo {
+/// What stays the same while a process runs. Read once and shared by all snapshots.
+#[derive(Debug, Default)]
+pub struct ProcId {
     pub pid: u32,
-    pub ppid: Option<u32>,
+    pub start: Start,
     pub name: String,
     pub exe: Option<PathBuf>,
     pub cmd: String,
+    /// The folder it worked in when it was first seen; [`Snapshot::running_in`] asks for the current one.
     pub cwd: Option<PathBuf>,
     pub user: String,
     pub uid: Option<u32>,
+    pub safety: Safety,
+    /// The outermost .app bundle the process belongs to.
+    pub app: Option<PathBuf>,
+    /// The app's main process (can be quit like ⌘Q).
+    pub is_main_app: bool,
+    /// Name, app and command line in lower case, for the search (made on the first search).
+    search: OnceLock<String>,
+}
+
+/// A process: what it is (see [`ProcId`], reachable directly: `p.name`) and what it does right now.
+#[derive(Clone, Debug)]
+pub struct ProcInfo {
+    pub id: Arc<ProcId>,
+    pub ppid: Option<u32>,
     pub cpu: f32,
     pub mem: u64,
     pub vmem: u64,
     pub status: &'static str,
     pub stopped: bool,
     pub run_time: u64,
+    /// Bytes since the previous refresh.
     pub disk_read: u64,
     pub disk_write: u64,
     /// Energy use, watts (CPU and GPU work of the process). `None` for other users' processes.
     pub power: Option<f32>,
-    pub safety: Safety,
-    /// The outermost .app bundle the process belongs to.
-    pub app: Option<PathBuf>,
-    /// The app's main process (can be quit like ⌘Q).
-    pub is_main_app: bool,
 }
 
-impl ProcInfo {
+impl std::ops::Deref for ProcInfo {
+    type Target = ProcId;
+    fn deref(&self) -> &ProcId {
+        &self.id
+    }
+}
+
+impl ProcId {
     pub fn app_name(&self) -> Option<String> {
         self.app.as_ref().map(|a| bundle_name(a))
+    }
+
+    /// Whether the search `needle` (in lower case) finds this process: by name, app, command line or PID.
+    pub fn found_by(&self, needle: &str) -> bool {
+        let text = self.search.get_or_init(|| format!("{}\n{}\n{}", self.name, self.app_name().unwrap_or_default(), self.cmd).to_lowercase());
+        needle.is_empty() || text.contains(needle) || needle.parse() == Ok(self.pid)
+    }
+
+    /// The process as something to send signals to.
+    pub fn target(&self) -> Target {
+        Target { pid: self.pid, start: self.start }
+    }
+}
+
+/// One particular process. A pid alone may belong to another process by the time the user has
+/// confirmed the dialog; together with the start time it cannot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Target {
+    pub pid: u32,
+    pub start: Start,
+}
+
+impl Target {
+    pub fn alive(&self) -> bool {
+        proclist::start_of(self.pid) == Some(self.start)
     }
 }
 
@@ -105,6 +154,7 @@ pub struct Snapshot {
     pub my_pid: u32,
     pub procs: Vec<ProcInfo>,
     pub by_pid: HashMap<u32, usize>,
+    groups: Arc<Vec<AppGroup>>,
     pub cpu_total: f32,
     pub cpu_count: usize,
     pub mem_used: u64,
@@ -118,9 +168,27 @@ pub struct Snapshot {
 pub struct Monitor {
     sys: System,
     users: Users,
-    /// Energy counters from the previous refresh: pid → (nanojoules, when).
-    energy: HashMap<u32, (u64, std::time::Instant)>,
+    seen: HashMap<u32, Seen>,
+    /// Reused for the arguments of new processes.
+    buf: Vec<u8>,
     pub snap: Snapshot,
+}
+
+/// A process as of the refresh its rates are counted from.
+struct Seen {
+    at: u64,
+    was: Counters,
+    /// `None`: a process without a path (`kernel_task`, one that is just ending) — not shown.
+    id: Option<Arc<ProcId>>,
+    rates: Rates,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Rates {
+    cpu: f32,
+    disk_read: u64,
+    disk_write: u64,
+    power: Option<f32>,
 }
 
 impl std::ops::Deref for Monitor {
@@ -141,7 +209,8 @@ impl Monitor {
         let mut m = Monitor {
             sys: System::new(),
             users: Users::new_with_refreshed_list(),
-            energy: HashMap::new(),
+            seen: HashMap::new(),
+            buf: Vec::new(),
             snap: Snapshot { my_uid: unsafe { libc::getuid() }, my_pid: std::process::id(), ..Default::default() },
         };
         m.refresh();
@@ -151,70 +220,50 @@ impl Monitor {
     pub fn refresh(&mut self) {
         self.sys.refresh_cpu_usage();
         self.sys.refresh_memory();
-        self.sys.refresh_processes_specifics(
-            ProcessesToUpdate::All,
-            true,
-            ProcessRefreshKind::nothing()
-                .with_cpu()
-                .with_memory()
-                .with_disk_usage()
-                .with_exe(UpdateKind::OnlyIfNotSet)
-                .with_cmd(UpdateKind::OnlyIfNotSet)
-                .with_cwd(UpdateKind::OnlyIfNotSet)
-                .with_user(UpdateKind::OnlyIfNotSet),
-        );
-        let (my_uid, my_pid) = (self.snap.my_uid, self.snap.my_pid);
-        let now = std::time::Instant::now();
-        let mut energy = HashMap::with_capacity(self.energy.len());
-        let mut procs = Vec::with_capacity(self.sys.processes().len());
-        for (pid, p) in self.sys.processes() {
-            if p.thread_kind().is_some() {
+        let list = proclist::all();
+        let (ticks, unix) = (proclist::ticks(), crate::disk::now_unix().max(0) as u64);
+        let mut seen = HashMap::with_capacity(list.len());
+        let mut procs = Vec::with_capacity(list.len());
+        for now in list {
+            // It has ended; only its parent has not looked at the result yet. Nothing to show or stop.
+            if now.state == State::Zombie {
                 continue;
             }
-            let pid = pid.as_u32();
-            let name = p.name().to_string_lossy().to_string();
-            let exe = p.exe().map(|e| e.to_path_buf());
-            let uid = p.user_id().map(|u| **u);
-            let user = p
-                .user_id()
-                .and_then(|u| self.users.get_user_by_id(u))
-                .map(|u| u.name().to_string())
-                .unwrap_or_else(|| uid.map(|u| u.to_string()).unwrap_or_else(|| "?".into()));
-            let cmd = p.cmd().iter().map(|s| s.to_string_lossy()).collect::<Vec<_>>().join(" ");
-            let status = p.status();
-            let du = p.disk_usage();
-            let power = energy_nj(pid).and_then(|nj| {
-                energy.insert(pid, (nj, now));
-                let (prev, t) = self.energy.get(&pid)?;
-                let dt = now.duration_since(*t).as_secs_f32();
-                (dt > 0.2).then(|| nj.saturating_sub(*prev) as f32 / 1e9 / dt)
-            });
-            procs.push(ProcInfo {
-                pid,
-                ppid: p.parent().map(|p| p.as_u32()),
-                safety: classify(pid, &name, exe.as_deref(), uid, my_uid, my_pid),
-                app: exe.as_deref().and_then(outer_app),
-                is_main_app: exe.as_deref().is_some_and(is_main_app_exe),
-                name,
-                exe,
-                cmd,
-                cwd: p.cwd().map(|c| c.to_path_buf()),
-                user,
-                uid,
-                cpu: p.cpu_usage(),
-                mem: p.memory(),
-                vmem: p.virtual_memory(),
-                status: status_text(status),
-                stopped: matches!(status, sysinfo::ProcessStatus::Stop),
-                run_time: p.run_time(),
-                disk_read: du.read_bytes,
-                disk_write: du.written_bytes,
-                power,
-            });
+            let pid = now.pid;
+            let before = self.seen.remove(&pid).filter(|s| s.was.start == now.start);
+            let entry = match before {
+                Some(s) => {
+                    // The same process running another program (a shell that became `node`).
+                    let same = s.was.comm == now.comm && s.was.uid == now.uid;
+                    let id = if same { s.id } else { self.identify(&now) };
+                    let secs = ticks_to_secs(ticks.saturating_sub(s.at));
+                    // Two refreshes in a row: too short to tell a rate, the last one still holds.
+                    if secs < 0.2 { Seen { id, ..s } } else { Seen { at: ticks, rates: rates(&s.was, &now, secs), was: now, id } }
+                }
+                None => Seen { at: ticks, was: now, id: self.identify(&now), rates: Rates::default() },
+            };
+            if let Some(id) = &entry.id {
+                let r = entry.rates;
+                procs.push(ProcInfo {
+                    id: id.clone(),
+                    ppid: (now.ppid > 0).then_some(now.ppid),
+                    cpu: r.cpu,
+                    mem: now.mem,
+                    vmem: now.vmem,
+                    status: status_text(now.state),
+                    stopped: now.state == State::Stopped,
+                    run_time: unix.saturating_sub(now.start.0),
+                    disk_read: r.disk_read,
+                    disk_write: r.disk_write,
+                    power: r.power,
+                });
+            }
+            seen.insert(pid, entry);
         }
-        self.energy = energy;
+        self.seen = seen;
         let s = &mut self.snap;
         s.by_pid = procs.iter().enumerate().map(|(i, p)| (p.pid, i)).collect();
+        s.groups = Arc::new(group(&procs));
         s.procs = procs;
         s.cpu_total = self.sys.global_cpu_usage();
         s.cpu_count = self.sys.cpus().len();
@@ -224,28 +273,79 @@ impl Monitor {
         s.swap_total = self.sys.total_swap();
         s.pressure = memory_pressure();
     }
+
+    /// The slow part, once per process: its program, arguments, owner and what they say about it.
+    fn identify(&mut self, c: &Counters) -> Option<Arc<ProcId>> {
+        let program = proclist::program(c.pid, &mut self.buf)?;
+        let exe = program.exe;
+        let name = exe.file_name().unwrap_or_default().to_string_lossy().to_string();
+        let user = self.users.iter().find(|u| **u.id() == c.uid).map(|u| u.name().to_string()).unwrap_or_else(|| c.uid.to_string());
+        let app = outer_app(&exe);
+        Some(Arc::new(ProcId {
+            pid: c.pid,
+            start: c.start,
+            safety: classify(c.pid, &name, Some(&exe), Some(c.uid), self.snap.my_uid, self.snap.my_pid),
+            is_main_app: app.as_deref().is_some_and(|a| is_main_exe_of(&exe, a)),
+            app,
+            name,
+            cmd: program.args.iter().map(|s| s.to_string_lossy()).collect::<Vec<_>>().join(" "),
+            cwd: proclist::cwd(c.pid),
+            user,
+            uid: Some(c.uid),
+            exe: Some(exe),
+            search: OnceLock::new(),
+        }))
+    }
 }
 
-/// Energy the process has used so far, nanojoules (`rusage_info_v6`, macOS 13+).
-fn energy_nj(pid: u32) -> Option<u64> {
-    // Only the fields up to `ri_energy_nj` matter; the size must match the kernel's struct.
-    #[repr(C)]
-    struct RusageV6 {
-        uuid: [u8; 16],
-        v4: [u64; 35],
-        flags: u64,
-        user_ptime: u64,
-        system_ptime: u64,
-        pinstructions: u64,
-        pcycles: u64,
-        energy_nj: u64,
-        rest: [u64; 15],
+/// How much of everything a process used per second (disk: in all) between two readings.
+fn rates(was: &Counters, now: &Counters, secs: f64) -> Rates {
+    let per_sec = |a: u64, b: u64| b.saturating_sub(a) as f64 / secs;
+    Rates {
+        cpu: (ticks_to_secs(now.cpu.saturating_sub(was.cpu)) / secs * 100.0) as f32,
+        disk_read: now.disk_read.saturating_sub(was.disk_read),
+        disk_write: now.disk_written.saturating_sub(was.disk_written),
+        power: was.energy.zip(now.energy).map(|(a, b)| (per_sec(a, b) / 1e9) as f32),
     }
-    const _: () = assert!(std::mem::size_of::<RusageV6>() == 464);
-    const RUSAGE_INFO_V6: libc::c_int = 6;
-    let mut ri: RusageV6 = unsafe { std::mem::zeroed() };
-    let r = unsafe { libc::proc_pid_rusage(pid as libc::c_int, RUSAGE_INFO_V6, &mut ri as *mut RusageV6 as *mut libc::rusage_info_t) };
-    (r == 0 && ri.energy_nj > 0).then_some(ri.energy_nj)
+}
+
+/// Kernel clock ticks (24 MHz on Apple Silicon, nanoseconds on Intel) to seconds.
+fn ticks_to_secs(t: u64) -> f64 {
+    static SCALE: OnceLock<f64> = OnceLock::new();
+    let scale = SCALE.get_or_init(proclist::seconds_per_tick);
+    t as f64 * scale
+}
+
+/// Group processes by app, in the order of their first process.
+fn group(procs: &[ProcInfo]) -> Vec<AppGroup> {
+    #[derive(PartialEq, Eq, Hash)]
+    enum Key<'a> {
+        App(&'a Path),
+        Name(&'a str),
+    }
+    let mut index: HashMap<Key, usize> = HashMap::new();
+    let mut out: Vec<AppGroup> = Vec::new();
+    for p in procs {
+        let key = p.app.as_deref().map_or(Key::Name(&p.name), Key::App);
+        let i = *index.entry(key).or_insert_with(|| {
+            let (key, label) = match &p.app {
+                Some(app) => (app.to_string_lossy().to_string(), bundle_name(app)),
+                None => (format!("name:{}", p.name), p.name.clone()),
+            };
+            let app = p.app.clone();
+            out.push(AppGroup { key, label, app, pids: Vec::new(), cpu: 0.0, mem: 0, power: None, safety: Safety::User });
+            out.len() - 1
+        });
+        let g = &mut out[i];
+        g.pids.push(p.pid);
+        g.cpu += p.cpu;
+        g.mem += p.mem;
+        if let Some(w) = p.power {
+            g.power = Some(g.power.unwrap_or(0.0) + w);
+        }
+        g.safety = g.safety.max(p.safety);
+    }
+    out
 }
 
 fn memory_pressure() -> u32 {
@@ -288,33 +388,27 @@ impl Snapshot {
         self.swap_total
     }
 
-    /// Group processes by app.
-    pub fn groups(&self) -> Vec<AppGroup> {
-        let mut map: HashMap<String, AppGroup> = HashMap::new();
-        for p in &self.procs {
-            let (key, label) = match &p.app {
-                Some(app) => (app.to_string_lossy().to_string(), bundle_name(app)),
-                None => (format!("name:{}", p.name), p.name.clone()),
-            };
-            let g = map.entry(key.clone()).or_insert_with(|| AppGroup {
-                key,
-                label,
-                app: p.app.clone(),
-                pids: Vec::new(),
-                cpu: 0.0,
-                mem: 0,
-                power: None,
-                safety: Safety::User,
-            });
-            g.pids.push(p.pid);
-            g.cpu += p.cpu;
-            g.mem += p.mem;
-            if let Some(w) = p.power {
-                g.power = Some(g.power.unwrap_or(0.0) + w);
-            }
-            g.safety = g.safety.max(p.safety);
-        }
-        map.into_values().collect()
+    /// Processes grouped by app (counted once per refresh).
+    pub fn groups(&self) -> &[AppGroup] {
+        &self.groups
+    }
+
+    pub fn group(&self, key: &str) -> Option<&AppGroup> {
+        self.groups.iter().find(|g| g.key == key)
+    }
+
+    /// Your processes whose program is inside `path`, or that work in a folder inside it right now.
+    pub fn running_in(&self, path: &Path) -> Vec<&ProcInfo> {
+        let inside = |p: &&ProcInfo| {
+            p.exe.as_deref().is_some_and(|e| e.starts_with(path))
+                || proclist::cwd(p.pid).as_deref().or(p.cwd.as_deref()).is_some_and(|c| c.starts_with(path))
+        };
+        self.procs.iter().filter(inside).collect()
+    }
+
+    /// These processes as something to send signals to; the ones already gone are left out.
+    pub fn targets(&self, pids: &[u32]) -> Vec<Target> {
+        pids.iter().filter_map(|p| self.get(*p)).map(|p| p.target()).collect()
     }
 
     /// Depth-first order of the process tree: (pid, depth).
@@ -349,34 +443,33 @@ impl Snapshot {
     }
 }
 
-fn status_text(s: sysinfo::ProcessStatus) -> &'static str {
-    use sysinfo::ProcessStatus::*;
+fn status_text(s: State) -> &'static str {
     match s {
-        Run => tr("running"),
-        Sleep => tr("waiting"),
-        Idle => tr("idle"),
-        Stop => tr("PAUSED"),
-        Zombie => tr("zombie"),
-        _ => "—",
+        State::Running => tr("running"),
+        State::Waiting => tr("waiting"),
+        State::Stopped => tr("PAUSED"),
+        State::Zombie => tr("zombie"),
+        State::Unknown => "—",
     }
 }
 
 /// The outermost `.app` in a path (Chrome.app for helpers inside it).
 pub fn outer_app(exe: &Path) -> Option<PathBuf> {
-    let mut acc = PathBuf::new();
-    for c in exe.components() {
-        acc.push(c);
-        if c.as_os_str().to_string_lossy().ends_with(".app") {
-            return Some(acc);
+    let b = exe.as_os_str().as_bytes();
+    let mut from = 0;
+    while let Some(i) = b[from..].windows(4).position(|w| w == b".app") {
+        let end = from + i + 4;
+        if b.get(end).is_none_or(|c| *c == b'/') {
+            return Some(PathBuf::from(OsStr::from_bytes(&b[..end])));
         }
+        from = end;
     }
     None
 }
 
-/// `X.app/Contents/MacOS/X` at the top level of a bundle — the app's main executable.
-fn is_main_app_exe(exe: &Path) -> bool {
-    let Some(app) = outer_app(exe) else { return false };
-    exe.parent() == Some(&app.join("Contents").join("MacOS"))
+/// `X.app/Contents/MacOS/X` at the top level of the bundle `app` — its main executable.
+fn is_main_exe_of(exe: &Path, app: &Path) -> bool {
+    exe.parent().and_then(|d| d.strip_prefix(app).ok()) == Some(Path::new("Contents/MacOS"))
 }
 
 /// Stopping these would freeze the Mac, log you out or restart it.
@@ -544,8 +637,17 @@ fn known(name: &str) -> Option<&'static str> {
 }
 
 /// Send a signal. Returns a readable error.
-pub fn send_signal(pid: u32, sig: i32) -> Result<(), String> {
-    if unsafe { libc::kill(pid as libc::pid_t, sig) } == 0 {
+pub fn send_signal(t: Target, sig: i32) -> Result<(), String> {
+    if !t.alive() {
+        return Err(tr("the process has already exited").into());
+    }
+    let pid = t.pid as libc::pid_t;
+    let paused = sig == libc::SIGTERM && proclist::one(t.pid).is_some_and(|c| c.state == State::Stopped);
+    if unsafe { libc::kill(pid, sig) } == 0 {
+        // A paused process gets the request to quit only once it runs again.
+        if paused {
+            unsafe { libc::kill(pid, libc::SIGCONT) };
+        }
         return Ok(());
     }
     let err = std::io::Error::last_os_error();
@@ -557,8 +659,11 @@ pub fn send_signal(pid: u32, sig: i32) -> Result<(), String> {
 }
 
 /// Send a signal as administrator: macOS shows its own password prompt.
-pub fn send_signal_admin(pids: &[u32], sig: i32) -> Result<(), String> {
-    let list = pids.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(" ");
+pub fn send_signal_admin(targets: &[Target], sig: i32) -> Result<(), String> {
+    let list = targets.iter().filter(|t| t.alive()).map(|t| t.pid.to_string()).collect::<Vec<_>>().join(" ");
+    if list.is_empty() {
+        return Err(tr("the process has already exited").into());
+    }
     let script = format!("do shell script \"/bin/kill -{sig} {list}\" with administrator privileges");
     let out = std::process::Command::new("osascript").arg("-e").arg(script).output().map_err(|e| e.to_string())?;
     if out.status.success() {
@@ -633,8 +738,111 @@ mod tests {
         let helper = Path::new(
             "/Applications/Google Chrome.app/Contents/Frameworks/X.framework/Helpers/Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper",
         );
-        assert_eq!(outer_app(helper).unwrap(), Path::new("/Applications/Google Chrome.app"));
-        assert!(!is_main_app_exe(helper));
-        assert!(is_main_app_exe(Path::new("/Applications/Safari.app/Contents/MacOS/Safari")));
+        let app = outer_app(helper).unwrap();
+        assert_eq!(app, Path::new("/Applications/Google Chrome.app"));
+        assert!(!is_main_exe_of(helper, &app));
+        assert!(is_main_exe_of(Path::new("/Applications/Safari.app/Contents/MacOS/Safari"), Path::new("/Applications/Safari.app")));
+        assert_eq!(outer_app(Path::new("/Applications/Safari.app")).unwrap(), Path::new("/Applications/Safari.app"));
+        assert_eq!(outer_app(Path::new("/opt/my.application/x.apple")), None);
+        assert_eq!(outer_app(Path::new("/a.apps/b.app/c")).unwrap(), Path::new("/a.apps/b.app"));
+    }
+
+    fn proc(pid: u32, name: &str, app: Option<&str>, mem: u64) -> ProcInfo {
+        let id = ProcId { pid, name: name.into(), app: app.map(Into::into), cmd: format!("/bin/{name} --Port 80"), ..Default::default() };
+        ProcInfo {
+            id: Arc::new(id),
+            ppid: None,
+            cpu: 1.0,
+            mem,
+            vmem: 0,
+            status: "",
+            stopped: false,
+            run_time: 0,
+            disk_read: 0,
+            disk_write: 0,
+            power: None,
+        }
+    }
+
+    #[test]
+    fn groups_and_search() {
+        let chrome = Some("/Applications/Chrome.app");
+        let procs = [proc(10, "node", None, 5), proc(11, "Chrome", chrome, 100), proc(12, "node", None, 7), proc(13, "Helper", chrome, 50)];
+        let g = group(&procs);
+        assert_eq!(
+            g.iter().map(|g| (g.label.as_str(), g.mem, g.pids.clone())).collect::<Vec<_>>(),
+            [("node", 12, vec![10, 12]), ("Chrome", 150, vec![11, 13])]
+        );
+        assert_eq!((g[0].key.as_str(), g[1].key.as_str()), ("name:node", "/Applications/Chrome.app"));
+        let found = |needle: &str| procs.iter().filter(|p| p.found_by(needle)).map(|p| p.pid).collect::<Vec<_>>();
+        assert_eq!(found("chrome"), [11, 13], "a helper is found by its app");
+        assert_eq!(found("--port"), [10, 11, 12, 13]);
+        assert_eq!(found("12"), [12]);
+        assert_eq!(found(""), [10, 11, 12, 13]);
+    }
+
+    #[test]
+    fn rates_between_refreshes() {
+        let me = proclist::one(std::process::id()).unwrap();
+        let second = (1.0 / proclist::seconds_per_tick()) as u64;
+        let was = Counters { cpu: 5 * second, disk_read: 100, disk_written: 10, energy: Some(1_000_000_000), ..me };
+        let now = Counters { cpu: 6 * second, disk_read: 400, disk_written: 10, energy: Some(5_000_000_000), ..me };
+        let r = rates(&was, &now, 2.0);
+        assert!((r.cpu - 50.0).abs() < 0.1, "a second of CPU in two seconds: {}", r.cpu);
+        assert_eq!((r.disk_read, r.disk_write), (300, 0));
+        assert!((r.power.unwrap() - 2.0).abs() < 0.001);
+        assert_eq!(rates(&Counters { energy: None, ..was }, &now, 2.0).power, None);
+    }
+
+    /// Pausing is seen, "Stop" works on a paused process, and a stale target is never signalled.
+    #[test]
+    fn pause_resume_and_stop() {
+        let mut child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        let pid = child.id();
+        let mut m = Monitor::new();
+        let t = m.get(pid).expect("a new process is listed").target();
+        let wait = |m: &mut Monitor, stopped: bool| {
+            (0..100).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                m.refresh();
+                m.get(pid).is_some_and(|p| p.stopped == stopped)
+            })
+        };
+        send_signal(t, libc::SIGSTOP).unwrap();
+        assert!(wait(&mut m, true), "the pause is seen");
+        send_signal(t, libc::SIGCONT).unwrap();
+        assert!(wait(&mut m, false), "the resume is seen");
+        let other = Target { start: (t.start.0 - 1, 0), ..t };
+        assert!(send_signal(other, libc::SIGKILL).is_err(), "another process that had this pid");
+        assert!(t.alive());
+        send_signal(t, libc::SIGSTOP).unwrap();
+        assert!(wait(&mut m, true));
+        send_signal(t, libc::SIGTERM).unwrap();
+        // Before `wait` it is a zombie: gone for the user all the same.
+        let gone = (0..100).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            m.refresh();
+            !m.alive(pid)
+        });
+        assert!(gone && !t.alive());
+        child.wait().unwrap();
+        assert!(!t.alive());
+    }
+
+    /// A process that becomes another program (`exec`) is shown as that program.
+    #[test]
+    fn sees_exec() {
+        let mut child = std::process::Command::new("sh").args(["-c", "sleep 0.4; exec sleep 60"]).spawn().unwrap();
+        let mut m = Monitor::new();
+        let name = |m: &Monitor| m.get(child.id()).map(|p| p.name.clone());
+        assert_ne!(name(&m).as_deref(), Some("sleep"));
+        let seen = (0..200).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            m.refresh();
+            name(&m).as_deref() == Some("sleep")
+        });
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(seen);
     }
 }

@@ -2,7 +2,9 @@
 //! removal always goes through the Trash (see `trash.rs`).
 
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -73,6 +75,10 @@ impl ScanShared {
         Self::with_dirs(true)
     }
 
+    pub fn dir(&self, p: &Path) -> Option<DirStat> {
+        self.dirs.lock().unwrap().get(p)
+    }
+
     fn with_dirs(keep_dirs: bool) -> ScanShared {
         ScanShared {
             keep_dirs,
@@ -99,6 +105,7 @@ pub struct Scan {
 
 fn make_pool(name: &'static str, background: bool) -> rayon::ThreadPool {
     rayon::ThreadPoolBuilder::new()
+        .num_threads(crate::work_threads())
         .thread_name(move |i| format!("macpilot-{name}-{i}"))
         .start_handler(move |_| {
             if background {
@@ -186,7 +193,7 @@ impl Scan {
     }
 
     pub fn dir(&self, p: &Path) -> Option<DirStat> {
-        self.shared.dirs.lock().unwrap().get(p)
+        self.shared.dir(p)
     }
 
     pub fn covers(&self, p: &Path) -> bool {
@@ -315,50 +322,59 @@ pub fn now_unix() -> i64 {
 
 /// Photos, video and music.
 pub fn is_media(p: &Path) -> bool {
-    let Some(ext) = p.extension().map(|e| e.to_string_lossy().to_lowercase()) else { return false };
+    p.file_name().is_some_and(is_media_name)
+}
+
+/// The same by the file name alone. Asked for every file of a scan, so nothing is allocated.
+fn is_media_name(name: &OsStr) -> bool {
+    let Some(ext) = Path::new(name).extension().map(|e| e.as_bytes()) else { return false };
+    let mut low = [0u8; 16];
+    let Some(low) = low.get_mut(..ext.len()) else { return false };
+    low.copy_from_slice(ext);
+    low.make_ascii_lowercase();
     matches!(
-        ext.as_str(),
-        "jpg"
-            | "jpeg"
-            | "png"
-            | "heic"
-            | "heif"
-            | "gif"
-            | "tif"
-            | "tiff"
-            | "webp"
-            | "bmp"
-            | "raw"
-            | "dng"
-            | "cr2"
-            | "cr3"
-            | "nef"
-            | "arw"
-            | "orf"
-            | "rw2"
-            | "raf"
-            | "psd"
-            | "mov"
-            | "mp4"
-            | "m4v"
-            | "avi"
-            | "mkv"
-            | "mts"
-            | "m2ts"
-            | "3gp"
-            | "webm"
-            | "mp3"
-            | "m4a"
-            | "flac"
-            | "wav"
-            | "aac"
-            | "aiff"
-            | "aif"
-            | "ogg"
-            | "photoslibrary"
-            | "aplibrary"
-            | "fcpbundle"
-            | "imovielibrary"
+        &*low,
+        b"jpg"
+            | b"jpeg"
+            | b"png"
+            | b"heic"
+            | b"heif"
+            | b"gif"
+            | b"tif"
+            | b"tiff"
+            | b"webp"
+            | b"bmp"
+            | b"raw"
+            | b"dng"
+            | b"cr2"
+            | b"cr3"
+            | b"nef"
+            | b"arw"
+            | b"orf"
+            | b"rw2"
+            | b"raf"
+            | b"psd"
+            | b"mov"
+            | b"mp4"
+            | b"m4v"
+            | b"avi"
+            | b"mkv"
+            | b"mts"
+            | b"m2ts"
+            | b"3gp"
+            | b"webm"
+            | b"mp3"
+            | b"m4a"
+            | b"flac"
+            | b"wav"
+            | b"aac"
+            | b"aiff"
+            | b"aif"
+            | b"ogg"
+            | b"photoslibrary"
+            | b"aplibrary"
+            | b"fcpbundle"
+            | b"imovielibrary"
     )
 }
 
@@ -474,8 +490,8 @@ fn walk_in(s: &ScanShared, path: &Path, dir_mtime: i64, done: &mut Measured) -> 
     let mut subdirs = Vec::new();
     // Directory entries do not follow symlinks, so nothing is counted twice.
     for e in rd {
-        let path = path.join(&e.name);
         if e.is_dir {
+            let path = path.join(&e.name);
             if !skip_dir(&path) {
                 subdirs.push((path, e.mtime));
             }
@@ -490,13 +506,13 @@ fn walk_in(s: &ScanShared, path: &Path, dir_mtime: i64, done: &mut Measured) -> 
         st.files += 1;
         st.modified = st.modified.max(e.mtime);
         st.used = st.used.max(used);
-        let media = is_media(&path);
+        let media = is_media_name(&e.name);
         if media {
             st.media += size;
         }
         if size >= TRACK_FILE && s.keep_dirs {
             let mut big = s.big.lock().unwrap();
-            big.push(FileRec { size, path, modified: e.mtime, used, media });
+            big.push(FileRec { size, path: path.join(&e.name), modified: e.mtime, used, media });
             if big.len() > TRACK_KEEP * 2 {
                 big.sort_by_key(|a| std::cmp::Reverse(a.size));
                 big.truncate(TRACK_KEEP);
@@ -836,7 +852,10 @@ pub fn deletion_safety(p: &Path) -> (DelSafety, String) {
     // APFS is usually case-insensitive: ~/library/keychains is the same folder as ~/Library/Keychains.
     let rel_s = rel.to_string_lossy().to_lowercase();
     let rel = Path::new(&rel_s);
-    let under = |t: &str| rel.starts_with(t.to_lowercase());
+    let under = |t: &str| {
+        let mut inner = rel.components();
+        Path::new(t).components().all(|c| inner.next().is_some_and(|x| x.as_os_str().eq_ignore_ascii_case(c.as_os_str())))
+    };
     if rel_s.is_empty() {
         return (Blocked, tr("This is your home folder.").into());
     }
@@ -900,30 +919,32 @@ pub fn deletion_safety(p: &Path) -> (DelSafety, String) {
         return (Careful, tr("Cloud folder (iCloud, Dropbox…): removal syncs and deletes it on ALL your devices.").into());
     }
 
-    let safe_tree: [(&str, &str); 19] = [
-        ("Library/Developer/Xcode/UserData/Previews", tr("SwiftUI preview data — recreated when needed.")),
-        ("Library/iTunes/iPhone Software Updates", tr("Downloaded iPhone/iPad firmware — downloaded again when needed.")),
-        ("Library/Containers/com.apple.mail/Data/Library/Mail Downloads", tr("Mail attachments you opened — the originals stay in the messages.")),
-        ("Library/Caches", tr("App cache — recreated automatically.")),
-        ("Library/Logs", tr("Logs — safe to remove.")),
-        ("Library/Developer/Xcode/DerivedData", tr("Xcode build files — recreated on the next build.")),
-        ("Library/Developer/Xcode/iOS DeviceSupport", tr("iPhone debug symbols — downloaded again when a device connects.")),
-        ("Library/Developer/Xcode/watchOS DeviceSupport", tr("Apple Watch debug symbols — downloaded again when needed.")),
-        ("Library/Developer/CoreSimulator/Caches", tr("Simulator cache — recreated automatically.")),
-        (".Trash", tr("Already in the Trash.")),
-        (".npm/_cacache", tr("npm cache — downloaded again when needed.")),
-        (".npm/_npx", tr("npx cache.")),
-        (".cache", tr("Command-line tools cache.")),
-        (".gradle/caches", tr("Gradle cache — downloaded again when needed.")),
-        (".cargo/registry", tr("Cargo crate cache — downloaded again when needed.")),
-        (".cargo/git", tr("Cargo git dependency cache.")),
-        (".bun/install/cache", tr("Bun cache.")),
-        ("Library/pnpm/store", tr("pnpm store — downloaded again when needed.")),
-        (".pnpm-store", tr("pnpm store — downloaded again when needed.")),
+    // The explanations are translated only when one is needed: this runs for every row of a list.
+    type Why = fn() -> &'static str;
+    const SAFE_TREE: &[(&str, Why)] = &[
+        ("Library/Developer/Xcode/UserData/Previews", || tr("SwiftUI preview data — recreated when needed.")),
+        ("Library/iTunes/iPhone Software Updates", || tr("Downloaded iPhone/iPad firmware — downloaded again when needed.")),
+        ("Library/Containers/com.apple.mail/Data/Library/Mail Downloads", || tr("Mail attachments you opened — the originals stay in the messages.")),
+        ("Library/Caches", || tr("App cache — recreated automatically.")),
+        ("Library/Logs", || tr("Logs — safe to remove.")),
+        ("Library/Developer/Xcode/DerivedData", || tr("Xcode build files — recreated on the next build.")),
+        ("Library/Developer/Xcode/iOS DeviceSupport", || tr("iPhone debug symbols — downloaded again when a device connects.")),
+        ("Library/Developer/Xcode/watchOS DeviceSupport", || tr("Apple Watch debug symbols — downloaded again when needed.")),
+        ("Library/Developer/CoreSimulator/Caches", || tr("Simulator cache — recreated automatically.")),
+        (".Trash", || tr("Already in the Trash.")),
+        (".npm/_cacache", || tr("npm cache — downloaded again when needed.")),
+        (".npm/_npx", || tr("npx cache.")),
+        (".cache", || tr("Command-line tools cache.")),
+        (".gradle/caches", || tr("Gradle cache — downloaded again when needed.")),
+        (".cargo/registry", || tr("Cargo crate cache — downloaded again when needed.")),
+        (".cargo/git", || tr("Cargo git dependency cache.")),
+        (".bun/install/cache", || tr("Bun cache.")),
+        ("Library/pnpm/store", || tr("pnpm store — downloaded again when needed.")),
+        (".pnpm-store", || tr("pnpm store — downloaded again when needed.")),
     ];
-    for (t, why) in safe_tree {
+    for (t, why) in SAFE_TREE {
         if under(t) {
-            return (Safe, why.into());
+            return (Safe, why().into());
         }
     }
     if let Some(kind) = crate::devjunk::artifact_kind(p).filter(|_| crate::devjunk::in_user_project(p)) {
@@ -969,6 +990,16 @@ mod tests {
             assert_eq!(deletion_safety(&h(r)).0, DelSafety::Blocked, "~/{r}");
         }
         assert_eq!(deletion_safety(Path::new("/Applications/Foo.app/Contents/MacOS/Foo")).0, DelSafety::Blocked);
+    }
+
+    #[test]
+    fn media_by_extension() {
+        for name in ["a.jpg", "A.JPG", "фото.HeIc", "x.photoslibrary", "x.imovielibrary", "b.tar.mp4"] {
+            assert!(is_media(Path::new("/x").join(name).as_path()), "{name}");
+        }
+        for name in ["jpg", ".jpg", "a.jpgx", "a.", "a.txt", "a.averyveryverylongextension", "x.jpg/readme"] {
+            assert!(!is_media(Path::new("/x").join(name).as_path()), "{name}");
+        }
     }
 
     #[test]

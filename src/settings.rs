@@ -162,7 +162,7 @@ impl Settings {
             self.file_access,
             self.excluded.iter().map(|e| format!("excluded = {e}\n")).collect::<String>()
         );
-        std::fs::write(file(), text)
+        crate::write_file(&file(), text)
     }
 
     /// Excluded folders as full paths.

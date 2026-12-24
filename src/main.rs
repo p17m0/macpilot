@@ -140,7 +140,7 @@ fn report_stale(days: i64) {
 
 fn report_junk(days: i64) {
     let scan = scan_home();
-    let junk = devjunk::find(&scan);
+    let junk = devjunk::find(&scan.shared);
     let cutoff = disk::now_unix() - days * 86_400;
     let old: u64 = junk.iter().filter(|j| j.project_modified < cutoff).map(|j| j.size).sum();
     let total: u64 = junk.iter().map(|j| j.size).sum();
@@ -234,7 +234,7 @@ fn report_net() {
     mon.refresh();
     let mut rows: Vec<(String, macpilot::net::Rate)> = mon
         .groups()
-        .into_iter()
+        .iter()
         .map(|g| {
             let mut sum = macpilot::net::Rate::default();
             for r in g.pids.iter().filter_map(|p| rates.get(p)) {
@@ -243,7 +243,7 @@ fn report_net() {
                 sum.received += r.received;
                 sum.sent += r.sent;
             }
-            (g.label, sum)
+            (g.label.clone(), sum)
         })
         .filter(|(_, r)| r.received + r.sent > 0)
         .collect();
@@ -287,7 +287,7 @@ fn report_battery() {
     let mut mon = procs::Monitor::new();
     std::thread::sleep(Duration::from_millis(1500));
     mon.refresh();
-    let mut groups: Vec<_> = mon.groups().into_iter().filter(|g| g.power.is_some_and(|p| p >= 0.05)).collect();
+    let mut groups: Vec<_> = mon.groups().iter().filter(|g| g.power.is_some_and(|p| p >= 0.05)).collect();
     groups.sort_by(|a, b| b.power.unwrap_or(0.0).total_cmp(&a.power.unwrap_or(0.0)));
     println!("\n{}:", tr("Using energy now"));
     if groups.is_empty() {

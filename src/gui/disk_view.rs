@@ -1,5 +1,6 @@
 //! Disk page: what takes space, and safe removal.
 
+use std::collections::HashSet;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -919,7 +920,7 @@ fn dupes(g: &mut Gui, ui: &mut Ui) {
     }
     let groups = ds.groups.lock().unwrap().clone();
     // Default copy to keep: the oldest one (first in the group).
-    for gr in &groups {
+    for gr in groups.iter() {
         if let Some(first) = gr.files.first() {
             let key = first.path.clone();
             g.dupes_keep.entry(key).or_insert_with(|| first.path.clone());
@@ -953,7 +954,20 @@ fn dupes(g: &mut Gui, ui: &mut Ui) {
                 )
                 .clicked()
                 {
-                    let items = to_remove.iter().map(|(p, s)| (p.clone(), *s, String::new())).collect();
+                    // The search may have been a while ago: a copy goes only if it and the one that
+                    // stays are still what they were.
+                    let sure: HashSet<&Path> = groups
+                        .iter()
+                        .filter(|gr| gr.files.first().is_some_and(|f| g.dupes_selected.contains(&f.path)))
+                        .filter_map(|gr| Some(gr.removable(g.dupes_keep.get(&gr.files.first()?.path)?)))
+                        .flatten()
+                        .map(|f| f.path.as_path())
+                        .collect();
+                    let items: Vec<_> =
+                        to_remove.iter().filter(|(p, _)| sure.contains(p.as_path())).map(|(p, s)| (p.clone(), *s, String::new())).collect();
+                    if items.len() < to_remove.len() {
+                        g.toast(tr("Some of these files were changed or removed since the search, so they are left alone. Search again to see the current state."), Level::Warn);
+                    }
                     ask_trash_many(g, items, "");
                 }
                 if w::plain_button(ui, tr("⟳ Search again")).clicked() {
@@ -1182,16 +1196,8 @@ pub fn ask_trash(g: &mut Gui, path: &Path) {
         (why, if safety == DelSafety::Safe { Level::Ok } else { Level::Warn }),
         (tr("It goes to the Trash and can be restored until the Trash is emptied.").into(), Level::Ok),
     ];
-    let running: Vec<String> = g
-        .snap
-        .procs
-        .iter()
-        .filter(|p| p.exe.as_deref().is_some_and(|e| e.starts_with(path)) || p.cwd.as_deref().is_some_and(|c| c.starts_with(path)))
-        .map(|p| p.name.clone())
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .take(5)
-        .collect();
+    let running: Vec<String> =
+        g.snap.running_in(path).iter().map(|p| p.name.clone()).collect::<std::collections::BTreeSet<_>>().into_iter().take(5).collect();
     if !running.is_empty() {
         lines.push((trf("Running from here right now: {0} — quit them first.", &[&running.join(", ")]), Level::Warn));
     }

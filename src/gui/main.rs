@@ -17,8 +17,9 @@ mod widgets;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText};
@@ -47,6 +48,9 @@ pub enum Page {
     History,
     Settings,
 }
+
+/// What each process listens on (pid → "8080 (local)").
+type Ports = Arc<HashMap<u32, Vec<String>>>;
 
 /// Disk volumes and big folders outside the home folder, gathered in the background.
 #[derive(Clone, Default)]
@@ -125,7 +129,7 @@ pub enum Sel {
 
 pub enum Action {
     Signal {
-        pids: Vec<u32>,
+        targets: Vec<procs::Target>,
         sig: i32,
         admin: bool,
     },
@@ -175,6 +179,8 @@ pub enum Msg {
         sig: i32,
     },
     Measured(usize, DirStat),
+    /// Build output found in these scan results.
+    Junk(Arc<disk::ScanShared>, Vec<Junk>),
     Apps(Vec<AppInfo>),
     Orphans(Vec<Orphan>),
     Leftovers(PathBuf, Vec<(PathBuf, u64)>),
@@ -210,7 +216,7 @@ pub struct Gui {
     pub settings: Settings,
     pub snap: Arc<Snapshot>,
     shared_snap: Arc<Mutex<Arc<Snapshot>>>,
-    pub ports: Arc<Mutex<HashMap<u32, Vec<String>>>>,
+    pub ports: Arc<Mutex<Ports>>,
     pub cpu_hist: VecDeque<f32>,
     pub mem_hist: VecDeque<f32>,
     last_hist: Instant,
@@ -300,6 +306,8 @@ pub struct Gui {
     pub clean_checked: HashSet<&'static str>,
     pub junk: Vec<Junk>,
     pub junk_dirty: bool,
+    /// Looking for it right now, in the background.
+    pub junk_looking: bool,
     pub junk_checked: HashSet<PathBuf>,
 
     // Apps
@@ -378,17 +386,20 @@ impl Gui {
                 }
             });
         }
-        // Listening ports, refreshed every 10 seconds.
-        let ports = Arc::new(Mutex::new(HashMap::new()));
+        // Listening ports, refreshed every 10 seconds while the Processes page is open: nothing else
+        // shows them, and `lsof` looks through the open files of every process.
+        let ports = Arc::new(Mutex::new(Arc::new(HashMap::new())));
         {
             let ports = ports.clone();
+            let ctx = ctx.clone();
             std::thread::spawn(move || {
                 macpilot::background_qos();
                 loop {
-                    let p = procs::listening_ports();
+                    nap_while(ports_wanted, Duration::ZERO, Duration::MAX);
+                    let p = Arc::new(procs::listening_ports());
                     *ports.lock().unwrap() = p;
-                    // Only the Processes page shows them: `lsof` waits for the window.
-                    nap(Duration::from_secs(10), Duration::MAX);
+                    ctx.request_repaint();
+                    std::thread::sleep(Duration::from_secs(10));
                 }
             });
         }
@@ -425,8 +436,8 @@ impl Gui {
                 loop {
                     let rates = meter.sample();
                     *net.lock().unwrap() = Arc::new(rates);
-                    // Hidden, only the total in the menu bar menu needs it.
-                    nap(Duration::from_secs(3), Duration::from_secs(20));
+                    // Elsewhere only the total in the menu bar menu needs it.
+                    nap_while(net_wanted, Duration::from_secs(3), Duration::from_secs(20));
                 }
             });
         }
@@ -571,6 +582,7 @@ impl Gui {
             targets,
             junk: Vec::new(),
             junk_dirty: true,
+            junk_looking: false,
             junk_checked: HashSet::new(),
             apps_mode: AppsMode::Installed,
             apps: None,
@@ -705,6 +717,11 @@ impl Gui {
     }
 
     fn logic(&mut self, ctx: &egui::Context) {
+        let procs = self.page == Page::Procs;
+        let net = self.settings.menu_bar && self.settings.bar_items.contains(&BarItem::Network);
+        if PROCS_SHOWN.swap(procs, Ordering::Relaxed) != procs || NET_IN_BAR.swap(net, Ordering::Relaxed) != net {
+            wake_readers();
+        }
         let latest = self.shared_snap.lock().unwrap().clone();
         if !Arc::ptr_eq(&latest, &self.snap) {
             self.snap = latest;
@@ -837,6 +854,18 @@ impl Gui {
                 if let Some(t) = self.targets.get_mut(i) {
                     t.stat = Some(st);
                 }
+            }
+            Msg::Junk(scan, mut junk) => {
+                // Another scan has taken its place meanwhile: its own search is on the way.
+                if !self.scan.as_ref().is_some_and(|s| Arc::ptr_eq(&s.shared, &scan)) {
+                    return;
+                }
+                // Saved results may name things removed since.
+                junk.retain(|j| std::fs::symlink_metadata(&j.path).is_ok());
+                let cutoff = disk::now_unix() - self.settings.junk_days * 86_400;
+                self.junk_checked = junk.iter().filter(|j| j.project_modified < cutoff).map(|j| j.path.clone()).collect();
+                self.junk = junk;
+                self.junk_looking = false;
             }
             Msg::Apps(mut a) => {
                 // Keep an app that was dropped on the window before the list was ready.
@@ -1256,6 +1285,7 @@ impl Gui {
     pub fn revoke_file_access(&mut self) {
         self.settings.file_access = false;
         self.save_settings();
+        self.junk_looking = false;
         self.scan = None;
         self.rescan = None;
         self.rescan_when_plugged = false;
@@ -1341,15 +1371,16 @@ impl Gui {
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         match a {
-            Action::Signal { pids, sig, admin } => {
+            Action::Signal { targets, sig, admin } => {
                 std::thread::spawn(move || {
                     let result = if admin {
-                        procs::send_signal_admin(&pids, sig)
+                        procs::send_signal_admin(&targets, sig)
                     } else {
                         let errs: Vec<String> =
-                            pids.iter().filter_map(|p| procs::send_signal(*p, sig).err().map(|e| format!("PID {p}: {e}"))).collect();
+                            targets.iter().filter_map(|t| procs::send_signal(*t, sig).err().map(|e| format!("PID {}: {e}", t.pid))).collect();
                         if errs.is_empty() { Ok(()) } else { Err(errs.join("; ")) }
                     };
+                    let pids = targets.iter().map(|t| t.pid).collect();
                     let _ = tx.send(Msg::Signalled { result, pids, sig });
                     ctx.request_repaint();
                 });
@@ -1565,7 +1596,8 @@ impl Gui {
         }
         self.last_alert_check = Instant::now();
         let hours = |h: u64| Duration::from_secs(h * 3600);
-        let groups = self.snap.groups();
+        let snap = self.snap.clone();
+        let groups = snap.groups();
 
         // An app stuck spawning copies of itself.
         if let Some(gr) = groups.iter().filter(|g| g.pids.len() >= 300).max_by_key(|g| g.pids.len()) {
@@ -1668,11 +1700,11 @@ impl Gui {
             lines.push(tr("Nothing is using much CPU").to_string());
         }
         // The busiest apps the user may quit (not macOS parts, not MacPilot).
-        let mut groups: Vec<_> = s.groups().into_iter().filter(|g| g.safety == procs::Safety::User && g.app.is_some()).collect();
+        let mut groups: Vec<_> = s.groups().iter().filter(|g| g.safety == procs::Safety::User && g.app.is_some()).collect();
         groups.sort_by(|a, b| b.cpu.total_cmp(&a.cpu));
         groups.truncate(3);
         let apps: Vec<String> = groups.iter().map(|g| format!("{} — {}", g.label, fmt::pct(g.cpu))).collect();
-        self.menu_apps = groups.into_iter().filter_map(|g| Some((g.app?, g.pids, g.key))).collect();
+        self.menu_apps = groups.into_iter().filter_map(|g| Some((g.app.clone()?, g.pids.clone(), g.key.clone()))).collect();
         let mut parts = Vec::new();
         for item in &self.settings.bar_items {
             match item {
@@ -1719,11 +1751,11 @@ impl Gui {
                 macpilot::space::save_summary(&cached);
                 // A full scan costs several watts for a while: on battery a cache from today is good enough.
                 let age = cached.cached_at.map(|t| disk::now_unix() - t).unwrap_or(i64::MAX);
-                let on_battery = macpilot::battery::read().is_some_and(|b| !b.plugged);
                 self.scan = Some(cached);
                 // Started again within the hour (an update, a crash): the results are still fresh.
                 let fresh = age < 3600;
-                if !fresh && on_battery && age < 86_400 {
+                // Asked last: reading the battery starts a program and waits for it.
+                if !fresh && age < 86_400 && macpilot::battery::read().is_some_and(|b| !b.plugged) {
                     self.rescan_when_plugged = true;
                 } else if !fresh {
                     self.rescan = Some(Scan::start(home.clone()));
@@ -1739,6 +1771,7 @@ impl Gui {
     pub fn start_scan(&mut self, root: PathBuf) {
         self.rescan = None;
         self.rescan_when_plugged = false;
+        self.junk_looking = false;
         self.scan = Some(Scan::start(root.clone()));
         self.big.clear();
         self.stale.clear();
@@ -1811,13 +1844,15 @@ impl Gui {
         if !self.junk_dirty {
             return;
         }
-        self.junk = macpilot::devjunk::find(scan);
-        if scan.cached_at.is_some() {
-            self.junk.retain(|j| std::fs::symlink_metadata(&j.path).is_ok());
-        }
-        let cutoff = disk::now_unix() - self.settings.junk_days * 86_400;
-        self.junk_checked = self.junk.iter().filter(|j| j.project_modified < cutoff).map(|j| j.path.clone()).collect();
+        // It looks for project files next to thousands of folders: long enough to be felt in the window.
         self.junk_dirty = false;
+        self.junk_looking = true;
+        let (scan, tx, ctx) = (scan.shared.clone(), self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let junk = macpilot::devjunk::find(&scan);
+            let _ = tx.send(Msg::Junk(scan, junk));
+            ctx.request_repaint();
+        });
     }
 
     pub fn dir_total(&self) -> u64 {
@@ -1832,6 +1867,7 @@ impl Gui {
             || self.dupes.as_ref().is_some_and(|d| !d.done())
             || self.apps.is_none()
             || self.app_updates_checking
+            || self.junk_looking
             || self.orphans.is_none()
             || self.startup.is_none()
             // Without the permission to read files nothing gets measured: do not wait for it.
@@ -1897,18 +1933,47 @@ pub fn apply_theme(ctx: &egui::Context, t: Theme) {
 }
 
 /// Sleep `shown` while the window is open and `hidden` while MacPilot sits in the menu bar — and
-/// wake up within a quarter of a second when the window opens again, so nothing on screen is stale.
+/// wake up as soon as the window opens again, so nothing on screen is stale.
 /// Each reading spawns a process or walks every process, so a menu bar app that sat idle all day
 /// used ~3% CPU when every monitor kept the window's pace.
 fn nap(shown: Duration, hidden: Duration) {
+    nap_while(mac::window_shown, shown, hidden);
+}
+
+/// The Processes page is on screen (the background readers have no other way to know).
+static PROCS_SHOWN: AtomicBool = AtomicBool::new(false);
+/// The menu bar item shows the network speed.
+static NET_IN_BAR: AtomicBool = AtomicBool::new(false);
+
+fn ports_wanted() -> bool {
+    PROCS_SHOWN.load(Ordering::Relaxed) && mac::window_shown()
+}
+
+fn net_wanted() -> bool {
+    NET_IN_BAR.load(Ordering::Relaxed) || ports_wanted()
+}
+
+/// Wakes the background readers early: the window opened, or another page needs its readings now.
+static WAKE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+
+pub fn wake_readers() {
+    // Taking the lock first means nobody is between looking at the flags and falling asleep.
+    drop(WAKE.0.lock().unwrap());
+    WAKE.1.notify_all();
+}
+
+/// Sleep `fast` while someone needs the reading, `slow` otherwise; a change is noticed at once
+/// (see [`wake_readers`]).
+fn nap_while(wanted: fn() -> bool, fast: Duration, slow: Duration) {
     let start = Instant::now();
+    let mut lock = WAKE.0.lock().unwrap();
     loop {
-        let want = if mac::window_shown() { shown } else { hidden };
+        let want = if wanted() { fast } else { slow };
         let left = want.saturating_sub(start.elapsed());
         if left.is_zero() {
             return;
         }
-        std::thread::sleep(left.min(Duration::from_millis(250)));
+        lock = WAKE.1.wait_timeout(lock, left.min(Duration::from_secs(60))).unwrap().0;
     }
 }
 

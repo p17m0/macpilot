@@ -270,6 +270,7 @@ pub fn hide_window() {
 /// Bring the window back, with the Dock icon.
 pub fn show_window() {
     WINDOW_SHOWN.store(true, std::sync::atomic::Ordering::Relaxed);
+    crate::wake_readers();
     let Some(mtm) = MainThreadMarker::new() else { return };
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);

@@ -5,7 +5,7 @@
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use crate::disk::{DirStat, Scan};
+use crate::disk::{DirStat, ScanShared};
 
 #[derive(Clone, Debug)]
 pub struct Junk {
@@ -102,8 +102,8 @@ pub fn in_user_project(p: &Path) -> bool {
 }
 
 /// All build/dependency folders found by the scan, largest first.
-pub fn find(scan: &Scan) -> Vec<Junk> {
-    let dirs = scan.shared.dirs.lock().unwrap();
+pub fn find(scan: &ScanShared) -> Vec<Junk> {
+    let dirs = scan.dirs.lock().unwrap();
     let mut cands: Vec<(PathBuf, &'static str, DirStat)> = dirs
         .iter()
         .filter(|(_, st)| st.size >= 1_000_000)
